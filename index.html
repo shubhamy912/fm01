@@ -1,0 +1,242 @@
+<!doctype html>
+<!-- FM-1 Sampler: a sampling companion for the M-VAVE FM-1 running SLOOP.
+     SPDX-License-Identifier: GPL-3.0-only
+     The sample-slot encoder and upload protocol are adapted from SLOOP's web editor
+     (github.com/isod89/sloop-fm1, based on Felucca by Leo Kuroshita / Hügelton Instruments). Changed 2026-12. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>FM-1 Sampler</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+:root{--body:#c9cbc4;--ink:#23251f;--k1:#ff6a4d;--k2:#b7e04a;--k3:#a98bff;--k4:#43d3e8}
+body{background:var(--body);color:var(--ink);font:12px/1.3 ui-monospace,Menlo,monospace;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
+  padding:calc(10px + env(safe-area-inset-top)) 12px calc(10px + env(safe-area-inset-bottom))}
+main{max-width:480px;margin:auto}
+.top{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+.name{font-weight:700;letter-spacing:.12em;margin-right:auto}
+.led{width:8px;height:8px;border-radius:50%;background:#777;display:inline-block;margin-right:3px}.led.on{background:#1f9d3a}
+button{font:600 12px ui-monospace,Menlo,monospace;color:var(--ink);background:#eceee8;border:0;border-radius:8px;min-height:42px;padding:0 8px;box-shadow:0 3px 0 #8d8f87;touch-action:none}
+button:active,button.held{transform:translateY(2px);box-shadow:0 1px 0 #8d8f87}
+button.sel{background:var(--ink);color:#fff}
+:focus-visible{outline:2px solid #1668c7;outline-offset:2px}
+canvas{width:100%;display:block;background:#0b0d0c;border-radius:12px;border:4px solid #1d1f1b}
+.knobs{display:grid;grid-template-columns:repeat(4,1fr);margin:12px 0}
+.knob{display:flex;flex-direction:column;align-items:center;gap:6px;touch-action:none}
+.dial{width:58px;height:58px;border-radius:50%;background:var(--c);box-shadow:0 4px 0 #0004,inset 0 0 0 7px #0002;position:relative}
+.dial:after{content:"";position:absolute;left:27px;top:5px;width:4px;height:17px;background:#111;border-radius:2px;transform-origin:2px 24px;transform:rotate(var(--a,0deg))}
+.knob b{font-size:10px;text-align:center}
+.row{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:6px;margin-bottom:10px}
+#rec{background:#c9301f;color:#fff}
+.pads{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.pads button{min-height:50px;font-size:15px}
+#msg{margin-top:10px;min-height:32px}
+</style>
+</head>
+<body>
+<main>
+  <div class="top"><span class="name">FM-1 SAMPLER</span>
+    <span><i class="led" id="ledA"></i>audio</span><span><i class="led" id="ledM"></i>midi</span>
+    <button id="connect">Connect</button></div>
+  <canvas id="c" width="440" height="230" aria-label="Display"></canvas>
+  <div class="knobs" id="knobs"></div>
+  <div class="row" id="modes"></div>
+  <div class="row"><button id="rec">REC</button><button id="play">PLAY</button><button id="open">OPEN</button><button id="wav">SAVE</button><button id="send">SEND</button></div>
+  <div class="pads" id="pads"></div>
+  <div id="msg" role="status">Plug the FM-1 into the iPhone with a USB data cable, then tap Connect.</div>
+  <input type="file" id="file" accept="audio/*,.wav,.mp3,.m4a,.aif,.aiff" hidden>
+</main>
+<script>
+"use strict";
+/*CORE*/
+const SLOT={DATA_OFF:512,RATE:22050,HDR:480,MAX:0x14000-512};
+const LANES=[36,35,38,39,42,46,44,37,40,43,48,49,51,70,63,56];
+const WHITE=[53,55,57,59,60,62,64,65,67,69,71,72,74,76,77,79];
+const STEP=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const ADJ=[-1,-1,-1,-1,2,4,6,8];
+/* IMA ADPCM, low nibble first */
+function adpcm(s){let p=0,i=0;const o=new Uint8Array((s.length+1)>>1);
+  for(let n=0;n<s.length;n++){const st=STEP[i];let d=s[n]-p,c=0;if(d<0){c=8;d=-d}let v=st>>3;
+    if(d>=st){c|=4;d-=st;v+=st}if(d>=st>>1){c|=2;d-=st>>1;v+=st>>1}if(d>=st>>2){c|=1;v+=st>>2}
+    p=Math.max(-32768,Math.min(32767,c&8?p-v:p+v));i=Math.max(0,Math.min(88,i+ADJ[c&7]));o[n>>1]|=c<<(4*(n&1))}
+  return o}
+function crc32(b){let c=0xFFFFFFFF;for(const x of b){c^=x;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1}return(c^0xFFFFFFFF)>>>0}
+/* SysEx data is 7 bit: each group of 7 bytes is preceded by its top bits */
+function pack7(b){const o=[];for(let i=0;i<b.length;i+=7){const g=Array.from(b.slice(i,i+7));o.push(g.reduce((m,x,j)=>m|((x>>7&1)<<j),0));for(const x of g)o.push(x&127)}return o}
+/* zones: [{s:Int16Array at 22050 Hz, root, lo, hi}] */
+function buildSlot(name,zones){let len=0;const parts=zones.map(z=>{const d=adpcm(z.s),off=len;len+=d.length;return{...z,d,off}});
+  if(len>SLOT.MAX)throw new Error("Too long for one slot.");
+  const data=new Uint8Array(len);parts.forEach(z=>data.set(z.d,z.off));
+  const hdr=new Uint8Array(SLOT.HDR),v=new DataView(hdr.buffer);v.setUint32(0,0x504D5346,true);v.setUint16(4,1,true);hdr[6]=parts.length;
+  const nm=name.toUpperCase().replace(/[^\x20-\x7E]/g,"").slice(0,8);for(let i=0;i<nm.length;i++)hdr[8+i]=nm.charCodeAt(i);
+  v.setUint32(16,len,true);v.setUint32(20,crc32(data),true);
+  parts.sort((a,b)=>a.root-b.root).forEach((z,j)=>{const b=32+j*28;
+    [z.off,z.s.length,0,z.s.length-1,SLOT.RATE/44100*65536].forEach((x,k)=>v.setUint32(b+k*4,x,true));
+    v.setInt16(b+20,z.root*16,true);hdr[b+25]=z.lo;hdr[b+26]=z.hi});
+  return{hdr,data}}
+function resample(x,from,to){if(from===to||x.length<2)return Float32Array.from(x);const k=Math.round(from/to);
+  if(from>to&&k>1){const y=new Float32Array(x.length);for(let i=0;i<x.length;i++){let s=0;const e=Math.min(x.length,i+k);for(let j=i;j<e;j++)s+=x[j];y[i]=s/(e-i)}x=y}
+  const step=from/to,out=new Float32Array(Math.ceil((x.length-1)/step));
+  for(let n=0;n<out.length;n++){const p=n*step,i=Math.floor(p),f=p-i;out[n]=x[i]*(1-f)+x[Math.min(x.length-1,i+1)]*f}return out}
+/*END*/
+
+const $=id=>document.getElementById(id);
+const say=t=>$("msg").textContent=t;
+const MODES=["SAMPLE","CHOP","SOUND","SEND"],COL=["#ff6a4d","#b7e04a","#a98bff","#43d3e8"];
+const S={mode:0,buf:null,rate:48000,start:0,end:1000,gain:0,pitch:0,chops:1,sel:0,fade:5,track:1,cut:64,res:20,atk:0,relv:40,slot:1,dest:0};
+let ac,midiIn,midiOut,stream,recNode,recording=null,playing=null,busy=false,waiting=null,level=0,replaceOK=0;
+const audio=()=>{ac=ac||new (window.AudioContext||window.webkitAudioContext)();if(ac.state!=="running")ac.resume();return ac};
+
+/* ---- four knobs per mode: [key, label, min, max, format] */
+const dB=v=>v+" dB",st=v=>(v>0?"+":"")+v+" st",num=v=>v,pct=v=>(v/10).toFixed(1)+"%";
+const KNOBS=[
+ [["start","START",0,999,pct],["end","END",1,1000,pct],["gain","GAIN",-24,12,dB],["pitch","PITCH",-24,24,st]],
+ [["chops","CHOPS",1,16,num],["sel","SELECT",0,15,v=>v+1],["fade","FADE",0,50,v=>v+" ms"],["pitch","PITCH",-24,24,st]],
+ [["cut","CUTOFF",0,127,num],["res","RESO",0,127,num],["atk","ATTACK",0,127,num],["relv","RELEASE",0,127,num]],
+ [["slot","SLOT",1,4,v=>"USR"+v],["dest","PLAY AS",0,1,v=>v?"DRUMS":"KEYS"],["gain","GAIN",-24,12,dB],["track","TRACK",1,4,num]]];
+const CC={cut:74,res:71,atk:73,relv:72};
+function setKnob(k,v){const d=KNOBS[S.mode][k],key=d[0];v=Math.max(d[2],Math.min(d[3],Math.round(v)));
+  if(key==="sel")v=Math.min(v,S.chops-1);if(v===S[key])return;S[key]=v;replaceOK=0;
+  if(key==="start"&&S.end<=v)S.end=v+1;if(key==="end"&&S.start>=v)S.start=v-1;
+  if(key==="chops")S.sel=Math.min(S.sel,v-1);
+  if(CC[key]){if(midiOut)midiOut.send([0xB0|(S.track-1),CC[key],v]);else say("Connect the FM-1 to change its sound.")}
+  paintKnobs()}
+function paintKnobs(){[...$("knobs").children].forEach((e,k)=>{const d=KNOBS[S.mode][k],v=S[d[0]];
+  e.querySelector(".dial").style.setProperty("--a",(-135+270*(v-d[2])/(d[3]-d[2]))+"deg");
+  e.querySelector("b").innerText=d[1]+"\n"+d[4](v);e.setAttribute("aria-label",d[1]);e.setAttribute("aria-valuemin",d[2]);e.setAttribute("aria-valuemax",d[3]);
+  e.setAttribute("aria-valuenow",v);e.setAttribute("aria-valuetext",String(d[4](v)))})}
+for(let k=0;k<4;k++){const e=document.createElement("div");e.className="knob";e.tabIndex=0;e.setAttribute("role","slider");
+  e.style.setProperty("--c",`var(--k${k+1})`);e.innerHTML='<div class="dial"></div><b></b>';let y,v0;
+  const d=()=>KNOBS[S.mode][k];
+  e.onpointerdown=ev=>{y=ev.clientY;v0=S[d()[0]];e.setPointerCapture(ev.pointerId)};
+  e.onpointermove=ev=>{if(e.hasPointerCapture(ev.pointerId))setKnob(k,v0+(y-ev.clientY)/180*(d()[3]-d()[2]))};
+  e.onkeydown=ev=>{const s={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1}[ev.key];if(s){ev.preventDefault();setKnob(k,S[d()[0]]+s)}};
+  $("knobs").append(e)}
+MODES.forEach((m,i)=>{const b=document.createElement("button");b.textContent=m;b.onclick=()=>{S.mode=i;[...$("modes").children].forEach((x,j)=>x.classList.toggle("sel",i===j));paintKnobs();
+  if(i===2)say("SOUND: knobs and pads control the FM-1, track "+S.track+" (pick the track in SEND).")};$("modes").append(b)});
+
+/* ---- sample and slices */
+function region(){const n=S.buf.length;return[Math.floor(S.start/1000*n),Math.min(n,Math.ceil(S.end/1000*n))]}
+function slices(){const[a,b]=region(),n=S.chops,w=(b-a)/n;return Array.from({length:n},(_,i)=>[Math.floor(a+i*w),Math.floor(a+(i+1)*w)])}
+/* one slice as it is heard and sent: pitched, faded, with gain */
+function render(a,b,rate){const x=resample(S.buf.subarray(a,b),S.rate*Math.pow(2,S.pitch/12),rate),g=Math.pow(10,S.gain/20),f=Math.min(x.length>>1,Math.round(S.fade/1000*rate));
+  for(let i=0;i<x.length;i++){let e=g;if(i<f)e*=i/f;if(x.length-1-i<f)e*=(x.length-1-i)/f;x[i]=Math.max(-1,Math.min(1,x[i]*e))}return x}
+function stop(){if(playing){playing.src.stop();playing=null}}
+function playRange(a,b){const c=audio(),d=render(a,b,c.sampleRate);if(!d.length)return;stop();
+  const buf=c.createBuffer(1,d.length,c.sampleRate);buf.getChannelData(0).set(d);const src=c.createBufferSource();src.buffer=buf;src.connect(c.destination);src.start();
+  const p=playing={src,a,b,t:c.currentTime,dur:buf.duration};src.onended=()=>{if(playing===p)playing=null}}
+function playPad(i){if(!S.buf)return say("Record or open a sound first.");const all=slices(),r=all.length>1&&all[i]?all[i]:region();
+  if(S.mode===1&&all[i]){S.sel=i;paintKnobs()}playRange(...r)}
+function load(data,rate){stop();S.buf=data;S.rate=rate;S.start=0;S.end=1000;S.gain=0;S.pitch=0;S.sel=0;replaceOK=0;paintKnobs();
+  say(`Loaded ${(data.length/rate).toFixed(1)} s. Trim with START and END, or go to CHOP.`)}
+
+/* ---- pads */
+function pad(i,on){const el=$("pads").children[i];el.classList.toggle("held",on);
+  if(S.mode===2){if(!midiOut){if(on)say("Connect the FM-1 first.");return}
+    midiOut.send([(on?0x90:0x80)|(S.track-1),(S.track===4?LANES:WHITE)[i],on?100:0])}
+  else if(on&&!recording)playPad(i)}
+for(let i=0;i<16;i++){const b=document.createElement("button");b.textContent=i+1;
+  b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);pad(i,true)};b.onpointerup=b.onpointercancel=()=>pad(i,false);
+  b.onclick=e=>{if(e.detail===0){pad(i,true);setTimeout(()=>pad(i,false),150)}};$("pads").append(b)}
+
+/* ---- connect: MIDI (control and upload) and USB audio (sampling) */
+const PORT=/fm-?1|felucca|sloop|sinco|usb-midi|composite/i;
+function pickMidi(m){midiIn=[...m.inputs.values()].find(p=>PORT.test(p.name));midiOut=[...m.outputs.values()].find(p=>PORT.test(p.name));
+  if(midiIn&&midiOut)midiIn.onmidimessage=onMidi;else midiIn=midiOut=null}
+$("connect").onclick=async()=>{const notes=[];audio();
+  if(!navigator.requestMIDIAccess)notes.push("This browser has no MIDI. On iPhone, open this page in MIDIWeb Browser.");
+  else try{pickMidi(await navigator.requestMIDIAccess({sysex:true}));if(!midiOut)notes.push("No FM-1 MIDI found: check the cable.")}
+  catch(e){midiIn=midiOut=null;notes.push("MIDI permission was refused.")}
+  let input="";
+  try{if(stream)stream.getTracks().forEach(t=>t.stop());
+    const raw={channelCount:2,echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+    stream=await navigator.mediaDevices.getUserMedia({audio:raw});
+    const fm=(await navigator.mediaDevices.enumerateDevices()).find(d=>d.kind==="audioinput"&&PORT.test(d.label));
+    if(fm){stream.getTracks().forEach(t=>t.stop());stream=await navigator.mediaDevices.getUserMedia({audio:{...raw,deviceId:{exact:fm.deviceId}}})}
+    input=stream.getAudioTracks()[0].label;
+    const c=audio();if(recNode)recNode.disconnect();recNode=c.createScriptProcessor(2048,2,1);recNode.onaudioprocess=capture;
+    c.createMediaStreamSource(stream).connect(recNode);recNode.connect(c.destination)}
+  catch(e){stream=null;notes.push("Audio input is not available: allow the microphone.")}
+  $("ledM").classList.toggle("on",!!midiOut);$("ledA").classList.toggle("on",!!stream);
+  if(input)notes.push("Audio input: "+input+(PORT.test(input)?".":" (this may not be the FM-1)."));
+  say(notes.join(" "))};
+
+/* ---- recording: waits for sound, stops on the button or after 30 s */
+function capture(e){const l=e.inputBuffer.getChannelData(0),r=e.inputBuffer.numberOfChannels>1?e.inputBuffer.getChannelData(1):l;
+  const m=new Float32Array(l.length);let pk=0;for(let i=0;i<l.length;i++){m[i]=(l[i]+r[i])/2;pk=Math.max(pk,Math.abs(m[i]))}level=pk;
+  if(!recording)return;
+  if(recording.armed){if(pk<0.01){recording.pre=m;return}recording.armed=false;if(recording.pre)recording.parts.push(recording.pre)}
+  recording.parts.push(m);recording.n+=m.length;if(recording.n>=ac.sampleRate*30)finish()}
+function finish(){const r=recording;recording=null;$("rec").textContent="REC";
+  const x=new Float32Array(r.parts.reduce((a,p)=>a+p.length,0));let o=0;for(const p of r.parts){x.set(p,o);o+=p.length}
+  let a=0,b=x.length;while(a<b&&Math.abs(x[a])<0.01)a++;while(b>a&&Math.abs(x[b-1])<0.003)b--;
+  if(b<=a)return say("Nothing recorded.");load(x.slice(Math.max(0,a-64),b),ac.sampleRate)}
+$("rec").onclick=()=>{if(recording)return finish();if(!stream)return say("Tap Connect first.");
+  stop();audio();recording={armed:true,parts:[],n:0};$("rec").textContent="STOP";say("Waiting for sound: play the FM-1.")};
+$("play").onclick=()=>{if(playing)return stop();if(!S.buf)return say("Record or open a sound first.");S.mode===1?playPad(S.sel):playRange(...region())};
+$("open").onclick=()=>{audio();$("file").click()};
+$("file").onchange=async e=>{const f=e.target.files[0];e.target.value="";if(!f)return;
+  try{const bytes=await f.arrayBuffer();const b=await new Promise((ok,no)=>audio().decodeAudioData(bytes,ok,no));
+    const x=new Float32Array(b.length);for(let c=0;c<b.numberOfChannels;c++)b.getChannelData(c).forEach((v,i)=>x[i]+=v/b.numberOfChannels);load(x,b.sampleRate)}
+  catch(err){say("That file could not be read as audio.")}};
+$("wav").onclick=async()=>{if(!S.buf)return say("Record or open a sound first.");const x=render(...region(),44100),v=new DataView(new ArrayBuffer(44+x.length*2));
+  const str=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));str(0,"RIFF");v.setUint32(4,36+x.length*2,true);str(8,"WAVEfmt ");
+  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,44100,true);v.setUint32(28,88200,true);v.setUint16(32,2,true);v.setUint16(34,16,true);str(36,"data");v.setUint32(40,x.length*2,true);
+  x.forEach((s,i)=>v.setInt16(44+i*2,s*32767,true));const file=new File([v],"fm1-sample.wav",{type:"audio/wav"});
+  if(navigator.canShare&&navigator.canShare({files:[file]})){try{await navigator.share({files:[file]})}catch(e){}return}
+  const a=document.createElement("a");a.href=URL.createObjectURL(file);a.download=file.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+
+/* ---- MIDI in and SysEx requests: F0 7D 46 4C cmd args F7 */
+function onMidi(e){const d=e.data;
+  if(d[0]===0xF0){if(waiting&&d[1]===0x7D&&d[2]===0x46&&d[3]===0x4C&&d[4]===waiting.cmd)waiting.done(Array.from(d.slice(5,-1)));return}
+  if((d[0]&0xF0)===0x90&&d[2]&&S.mode!==2&&!recording&&!busy&&S.buf){const i=((d[0]&15)===3?LANES:WHITE).indexOf(d[1]);if(i>=0)playPad(i)}}
+function request(cmd,args=[],ms=2000){return new Promise((ok,no)=>{const t=setTimeout(()=>{waiting=null;no(new Error("The FM-1 did not answer. Close other apps using it and tap Connect again."))},ms);
+  waiting={cmd,done:r=>{clearTimeout(t);waiting=null;ok(r)}};midiOut.send([0xF0,0x7D,0x46,0x4C,cmd,...args,0xF7])})}
+async function send(){if(!midiOut)return say("Connect the FM-1 first.");if(!S.buf)return say("Record or open a sound first.");if(busy)return;
+  const k=S.slot-1,kit=S.dest===1,cut=S.chops>1?slices():[region()];
+  const zones=cut.map(([a,b],i)=>{const s=Int16Array.from(render(a,b,SLOT.RATE),v=>Math.round(v*30000));
+    const root=kit?LANES[i]:cut.length>1?WHITE[i]:60,all=!kit&&cut.length===1;return{s,root,lo:all?0:root,hi:all?127:root}});
+  if(zones.some(z=>!z.s.length))return say("A slice is empty. Move START or END.");
+  const bytes=zones.reduce((a,z)=>a+((z.s.length+1)>>1),0);
+  if(bytes>SLOT.MAX)return say(`Too long: ${(bytes*2/SLOT.RATE).toFixed(1)} s, and a slot holds ${(SLOT.MAX*2/SLOT.RATE).toFixed(1)} s. Move END or raise PITCH.`);
+  busy=true;
+  try{const{hdr,data}=buildSlot("SMP"+S.slot,zones);
+    const info=await request(15);if(k>=info[0])throw new Error("This firmware has no USR"+S.slot+".");
+    let p=2;const used=[];for(let j=0;j<info[0];j++){used.push(info[p]);p=info.indexOf(0,p+1)+2}
+    /* some iPhone browsers have no confirm dialog, so replacing takes a second tap */
+    if(used[k]&&replaceOK!==S.slot){replaceOK=S.slot;return say(`USR${S.slot} already holds a sample. Tap SEND again to replace it.`)}
+    replaceOK=0;
+    if((await request(11,[k]))[1]!==0)throw new Error("The FM-1 refused the slot. Stop the song and retry.");
+    for(let off=0;off<data.length;off+=256){const a=SLOT.DATA_OFF+off,r=await request(12,[k,a&127,a>>7&127,a>>14&127,...pack7(data.subarray(off,off+256))]);
+      if(r[4]!==0)throw new Error("Writing failed. Stop the song and retry.");say(`Sending to USR${S.slot}: ${Math.round(100*Math.min(1,(off+256)/data.length))}%`)}
+    if((await request(13,[k,...pack7(hdr)],5000))[1]!==0)throw new Error("The FM-1 rejected the sample.");
+    say(kit?`Sent. On the drum track set KIT to USR${S.slot} and play the white keys.`:`Sent. On a synth track choose engine SAMPLE and SET = USR${S.slot}.`)}
+  catch(e){say(e.message)}finally{busy=false}}
+$("send").onclick=send;
+
+/* ---- the display: tape reels, waveform or faders */
+const g=$("c").getContext("2d");let spin=0;
+function text(t,x,y,c,align="center",size=14){g.fillStyle=c;g.font=size+"px ui-monospace,Menlo,monospace";g.textAlign=align;g.fillText(t,x,y)}
+function reel(x,y,c){g.strokeStyle=c;g.lineWidth=3;g.beginPath();g.arc(x,y,40,0,7);g.stroke();
+  for(let i=0;i<3;i++){const a=spin+i*2.094;g.beginPath();g.moveTo(x+9*Math.cos(a),y+9*Math.sin(a));g.lineTo(x+34*Math.cos(a),y+34*Math.sin(a));g.stroke()}}
+function draw(){requestAnimationFrame(draw);g.clearRect(0,0,440,230);if(recording&&!recording.armed||playing)spin+=0.07;
+  text(MODES[S.mode],10,20,COL[S.mode],"left",16);
+  if(S.mode===2){text("TRACK "+S.track,220,45,"#fff","center",18);["cut","res","atk","relv"].forEach((k,i)=>{const h=S[k]/127*130,x=45+i*100;g.fillStyle=COL[i];g.fillRect(x,202-h,50,h+3);text(KNOBS[2][i][1],x+25,222,COL[i])})}
+  else if(recording||!S.buf){reel(150,100,COL[0]);reel(290,100,COL[3]);
+    text(recording?(recording.armed?"waiting for sound":"recording "+(recording.n/ac.sampleRate).toFixed(1)+" s"):"record or open a sound",220,185,"#e8ece4");
+    g.fillStyle=COL[1];g.fillRect(70,208,300*Math.min(1,level),5)}
+  else{const n=S.buf.length,[a,b]=region(),amp=Math.pow(10,S.gain/20),X=p=>10+p/n*420;
+    for(let x=0;x<420;x++){const i=Math.floor(x/420*n),j=Math.max(i+1,Math.floor((x+1)/420*n));let m=0;for(let q=i;q<j;q+=Math.max(1,(j-i)>>6))m=Math.max(m,Math.abs(S.buf[q]));
+      const h=Math.max(1,Math.min(1,m*amp)*85);g.fillStyle=i>=a&&i<b?COL[S.mode]:"#444a42";g.fillRect(10+x,120-h,1,h*2)}
+    if(S.chops>1&&S.mode!==0)slices().forEach(([p,q],i)=>{g.fillStyle="#fff";g.fillRect(X(p),32,1,176);
+      if(i===S.sel&&S.mode===1){g.fillStyle="#ffffff26";g.fillRect(X(p),32,X(q)-X(p),176)}});
+    g.fillStyle="#fff";g.fillRect(X(a),32,2,176);g.fillRect(X(b)-2,32,2,176);
+    if(playing){const f=Math.min(1,(ac.currentTime-playing.t)/playing.dur);g.fillRect(X(playing.a+f*(playing.b-playing.a)),32,2,176)}
+    text((n/S.rate).toFixed(2)+" s",430,222,"#8a9086","right",12);
+    if(S.mode===3)text(`USR${S.slot} · ${S.dest?"drums":"keys"} · ${S.chops} part${S.chops>1?"s":""}`,430,20,"#fff","right")}}
+$("modes").children[0].click();draw();
+</script>
+</body>
+</html>
